@@ -17,12 +17,16 @@ Chain:
      but not privileged, it is registered in system_ext with its privileged
      permission allowlist so the Cast receiver stops crashing on Android 12.
      If Google Cast is already running, this step is skipped without changes.
+  6. If WhalePlay is blocked from starting AirPlay by the vendor's forced
+     upgrade check, the official signed WhalePlay update is installed,
+     verified against its SHA-256 and activated with a reboot.
 
 Requires Python 3 (stdlib only) and, for verification/usage, Android platform-tools.
 """
 
 import argparse
 import ftplib
+import hashlib
 import io
 import json
 import re
@@ -46,6 +50,20 @@ CONSENT_APK = "systemui-adb-consent.apk"
 MEDIASHELL_PACKAGE = "com.google.android.apps.mediashell"
 CAST_HTTP_PORT = 8008
 CAST_V2_PORT = 8009
+WHALEPLAY_PACKAGE = "com.zeasn.tv.cast"
+WHALEPLAY_SERVICE = (
+    "com.zeasn.tv.cast/com.changhong.mmp.airplay.service.MyAirPlayInitService"
+)
+WHALEPLAY_MIN_VERSION_CODE = 1051300
+WHALEPLAY_VERSION = "1.5.13"
+WHALEPLAY_APK_URL = (
+    "https://cache.zeasn.tv/prod/asp-mgr-api/asp/apk/com.zeasn.tv.cast/"
+    "signed7/202612040143401796348620771.apk"
+)
+WHALEPLAY_APK_SHA256 = (
+    "3ff024007d0b210e9b01bb90c178c4c98cac27135cd7d9209c62695c9dd7f84c"
+)
+AIRPLAY_PORTS = (7000, 7001, 7100)
 
 ROOT_SH = r"""#!/system/bin/sh
 exec > /data/local/tmp/rootlog 2>&1
@@ -378,9 +396,7 @@ def verify_adb(adb, host, port, timeout=15):
     return False
 
 
-def install_consent_ui(adb, host, port, apk_path, timeout=60):
-    serial = f"{host}:{port}"
-    log(f"[*] installing ADB consent UI: {apk_path.name}")
+def install_apk(adb, serial, apk_path, timeout=120, label="APK"):
     res = subprocess.run(
         [adb, "-s", serial, "install", "-r", str(apk_path)],
         capture_output=True, text=True, timeout=timeout,
@@ -391,7 +407,13 @@ def install_consent_ui(adb, host, port, apk_path, timeout=60):
     if res.returncode != 0 or "Success" not in out:
         if out:
             log(out)
-        raise SystemExit(f"failed to install ADB consent UI APK on {serial}")
+        raise SystemExit(f"failed to install {label} on {serial}")
+
+
+def install_consent_ui(adb, host, port, apk_path, timeout=60):
+    serial = f"{host}:{port}"
+    log(f"[*] installing ADB consent UI: {apk_path.name}")
+    install_apk(adb, serial, apk_path, timeout=timeout, label="ADB consent UI APK")
 
     pkg = subprocess.run(
         [adb, "-s", serial, "shell", "dumpsys", "package", "com.android.systemui"],
@@ -422,7 +444,11 @@ def package_state(adb, serial, package):
     flags_m = re.search(r"pkgFlags=\[([^\]]*)\]", out)
     stopped_m = re.search(r"User 0:[^\n]*stopped=(true|false)", out)
     code_paths = re.findall(r"^\s*codePath=(\S+)", out, re.M)
+    version_m = re.search(r"versionCode=(\d+)", out)
+    name_m = re.search(r"versionName=(\S+)", out)
     return {
+        "version_code": int(version_m.group(1)) if version_m else 0,
+        "version_name": name_m.group(1) if name_m else "?",
         "privileged": "PRIVILEGED" in (priv_m.group(1) if priv_m else ""),
         "system_flag": "SYSTEM" in (flags_m.group(1) if flags_m else ""),
         "system_path": any(
@@ -568,9 +594,9 @@ def wait_cast_ports(host, timeout=30):
     return False
 
 
-def reboot_and_wait(adb, host, port, timeout=180):
+def reboot_and_wait(adb, host, port, timeout=180, reason="Google Cast"):
     serial = f"{host}:{port}"
-    log("[*] rebooting projector to activate Google Cast...")
+    log(f"[*] rebooting projector to activate {reason}...")
     try:
         subprocess.run(
             [adb, "-s", serial, "reboot"],
@@ -709,6 +735,98 @@ def enable_google_cast(adb, host, port, timeout=180):
     log(
         f"[+] Google Cast enabled: {MEDIASHELL_PACKAGE} is privileged and ports "
         f"{CAST_HTTP_PORT}/{CAST_V2_PORT} are open"
+    )
+    return True
+
+
+def download_verified_apk(url, dest, sha256_hex, timeout=120):
+    log(f"[*] downloading official WhalePlay {WHALEPLAY_VERSION} APK...")
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(url, timeout=timeout) as response, dest.open("wb") as out:
+            shutil.copyfileobj(response, out)
+    except OSError as exc:
+        raise SystemExit(f"failed to download WhalePlay APK: {exc}") from exc
+    digest = hashlib.sha256()
+    with dest.open("rb") as src:
+        for chunk in iter(lambda: src.read(1024 * 1024), b""):
+            digest.update(chunk)
+    if digest.hexdigest() != sha256_hex:
+        raise SystemExit(
+            f"WhalePlay APK SHA-256 mismatch: {digest.hexdigest()} != {sha256_hex}"
+        )
+    log(
+        f"[+] WhalePlay APK downloaded and SHA-256 verified "
+        f"({dest.stat().st_size} bytes)"
+    )
+    return dest
+
+
+def wait_airplay_ports(host, timeout=30):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if all(tcp_open(host, port, 0.7) for port in AIRPLAY_PORTS):
+            return True
+        time.sleep(0.5)
+    return False
+
+
+def kickstart_airplay(adb, serial):
+    adb_shell(adb, serial, f"am startservice -n {WHALEPLAY_SERVICE}", timeout=15)
+    time.sleep(1.0)
+
+
+def install_whaleplay_update(adb, host, port, timeout=180):
+    serial = f"{host}:{port}"
+    log(
+        "[*] WhalePlay is blocked by the vendor forced upgrade; "
+        f"installing official {WHALEPLAY_VERSION}..."
+    )
+    with tempfile.TemporaryDirectory(prefix="cubelite_whaleplay_") as td:
+        apk = download_verified_apk(
+            WHALEPLAY_APK_URL, Path(td) / "whaleplay.apk", WHALEPLAY_APK_SHA256
+        )
+        install_apk(adb, serial, apk, timeout=max(timeout, 180), label="WhalePlay APK")
+    if not reboot_and_wait(
+        adb, host, port, timeout=max(timeout, 240),
+        reason="AirPlay (WhalePlay update)",
+    ):
+        raise SystemExit("projector did not return after AirPlay update reboot")
+    info = package_state(adb, serial, WHALEPLAY_PACKAGE)
+    if not info or info["version_code"] < WHALEPLAY_MIN_VERSION_CODE:
+        raise SystemExit("WhalePlay update did not become active after reboot")
+    return info
+
+
+def enable_airplay(adb, host, port, timeout=180):
+    serial = f"{host}:{port}"
+    log("[*] checking AirPlay (WhalePlay)...")
+    if wait_airplay_ports(host, 1):
+        log("[+] AirPlay already enabled (ports 7000/7001/7100 open); skipping")
+        return True
+    info = package_state(adb, serial, WHALEPLAY_PACKAGE)
+    if info is None:
+        log(f"[!] {WHALEPLAY_PACKAGE} is not installed; skipping AirPlay setup")
+        return False
+    updated = info["version_code"] < WHALEPLAY_MIN_VERSION_CODE
+    if updated:
+        info = install_whaleplay_update(adb, host, port, timeout)
+    else:
+        log(
+            f"[*] WhalePlay {info['version_name']} is installed; "
+            "restarting AirPlay service..."
+        )
+        kickstart_airplay(adb, serial)
+    if not wait_airplay_ports(host, 30):
+        if updated:
+            kickstart_airplay(adb, serial)
+        if not wait_airplay_ports(host, 20):
+            raise SystemExit(
+                "WhalePlay is installed but AirPlay ports 7000/7001/7100 did not open"
+            )
+    log(
+        f"[+] AirPlay enabled: WhalePlay {info['version_name']}, "
+        "ports 7000/7001/7100 open"
     )
     return True
 
@@ -870,6 +988,7 @@ def main():
             log("    adb devices")
             log(f"[!] ADB consent UI was not installed; install manually: adb install -r {consent_apk}")
             log("[!] Google Cast setup was not attempted (adb binary not found)")
+            log("[!] AirPlay setup was not attempted (adb binary not found)")
             return 0
 
         if not verify_adb(adb, host, args.adb_port, timeout=15):
@@ -880,6 +999,7 @@ def main():
 
         install_consent_ui(adb, host, args.adb_port, consent_apk)
         enable_google_cast(adb, host, args.adb_port)
+        enable_airplay(adb, host, args.adb_port)
         log("[+] DONE")
         return 0
     finally:

@@ -1,8 +1,8 @@
 # CubeLite ADB Unlock
 
-Однокомандная разблокировка ADB по локальной сети для проектора **Everycom CubeLite Max** на HiSilicon Hi3751V560 (Android 12, стоковая прошивка с `com.xiaobaifile.tv.kls` и `/system/bin/runshell`), плюс минимальное окно подтверждения ADB для последующих подключений других компьютеров и включение штатного Google Cast.
+Однокомандная разблокировка ADB по локальной сети для проектора **Everycom CubeLite Max** на HiSilicon Hi3751V560 (Android 12, стоковая прошивка с `com.xiaobaifile.tv.kls` и `/system/bin/runshell`), плюс минимальное окно подтверждения ADB для последующих подключений других компьютеров, включение штатного Google Cast и восстановление штатного AirPlay (WhalePlay).
 
-Не требует USB, SSH производителя, root на компьютере и перепрошивки. Скрипт сам добавляет ADB-ключ этого компьютера в `/data/misc/adb/adb_keys`, перезапускает `adbd`, устанавливает минимальное окно подтверждения `systemui-adb-consent.apk` и включает штатный Google Cast (Chromecast built-in). Другие компьютеры после этого авторизуются через окно на экране проектора.
+Не требует USB, SSH производителя, root на компьютере и перепрошивки. Скрипт сам добавляет ADB-ключ этого компьютера в `/data/misc/adb/adb_keys`, перезапускает `adbd`, устанавливает минимальное окно подтверждения `systemui-adb-consent.apk`, включает штатный Google Cast (Chromecast built-in) и восстанавливает AirPlay (WhalePlay). Другие компьютеры после этого авторизуются через окно на экране проектора.
 
 ## Проверено на
 
@@ -12,6 +12,7 @@
 - проверено после перезагрузки проектора (`adb reboot`): авторизация сохраняется без повторного запуска скрипта, а сам скрипт успешно работает после загрузки
 - окно подтверждения ADB: новый ключ → окно с отпечатком → «Разрешить» → `device` и `uid=2000(shell)`; отказ → повторный запрос; ключ сохраняется после `adb reboot`
 - Google Cast: `mediashell` включён как privileged `system_ext`, mDNS `_googlecast._tcp`, порты `8008`/`8009`, проверена трансляция видео и JPEG через Cast V2; повторный запуск при уже включённом Cast ничего не меняет
+- AirPlay: WhalePlay обновлён с 1.4.4 до официального 1.5.13, после перезагрузки сам поднимает AirPlay; mDNS `_airplay._tcp`/`_raop._tcp`, порты `7000`/`7001`/`7100`, `/server-info` отвечает `AirTunes/220.68`; повторный запуск при работающем AirPlay ничего не меняет
 
 ## Требования
 
@@ -20,6 +21,7 @@
 - Android platform-tools (`adb`) — для генерации/проверки ключа, установки окна подтверждения и дальнейшей работы. Скрипт ищет `adb` в `PATH` и стандартных путях SDK; можно указать `--adb /путь/к/adb`.
 - `systemui-adb-consent.apk` рядом со скриптом (уже в репозитории; можно указать другой путь через `--consent-apk`).
 - Для Google Cast: установленный `com.google.android.apps.mediashell` (Chromecast built-in из Play Store). Если его нет, шаг Google Cast пропускается; если Cast уже работает, скрипт ничего не меняет и не перезагружает проектор.
+- Для AirPlay: штатный `com.zeasn.tv.cast` (WhalePlay) и доступ в интернет на компьютере для загрузки официального APK 1.5.13 с `cache.zeasn.tv`, если установлена 1.4.4. Если AirPlay уже работает, шаг пропускается без загрузки и перезагрузки.
 - На компьютере нет существующего ADB-ключа? Скрипт создаст его через `adb keygen ~/.android/adbkey`, если файл `~/.android/adbkey.pub` отсутствует.
 - Если на компьютере включён firewall, разрешите входящий TCP на локальный HTTP-порт скрипта (по умолчанию случайный свободный; можно задать `--http-port`).
 
@@ -63,10 +65,12 @@ RESULT=OK
 [+] ADB consent UI ready: com.android.systemui 12-cubelite-consent-3
 [*] checking Google Cast (Chromecast built-in)...
 [+] Google Cast enabled: com.google.android.apps.mediashell is privileged and ports 8008/8009 are open
+[*] checking AirPlay (WhalePlay)...
+[+] AirPlay already enabled (ports 7000/7001/7100 open); skipping
 [+] DONE
 ```
 
-При первом включении Google Cast скрипт перезагружает проектор и ждёт возвращения ADB; при повторном запуске на уже настроенном проекторе выводится `[+] Google Cast already enabled (ports 8008/8009 open); skipping` без изменений и перезагрузки.
+При первом включении Google Cast или обновлении WhalePlay для AirPlay скрипт перезагружает проектор и ждёт возвращения ADB; при повторном запуске на уже настроенном проекторе оба шага выводят `already enabled ... skipping` без изменений и перезагрузки.
 
 После этого:
 
@@ -116,6 +120,20 @@ adb -s 192.168.50.85:5555 shell dumpsys package com.android.systemui | grep -E '
 
 После включения работают Cast V2 (`8009`), HTTP/DIAL/eureka (`8008`), mDNS `_googlecast._tcp` и Default Media Receiver; проверена трансляция видео H.264/AAC и JPEG-картинки с ноутбука. С телефона: Google Home / «Трансляция экрана» / Cast в приложении → выбрать `HiDPTAndroid Hi3751V560`. На несертифицированном устройстве возможны сообщения `CastAuth feature is disabled on this 3p device` или «Недоверенное устройство» — это ограничение сертификации Google Cast, локальный приёмник при этом работает.
 
+## AirPlay (WhalePlay)
+
+Штатный AirPlay реализован в системном `com.zeasn.tv.cast` (WhalePlay 1.4.4). Скрипт проверяет и восстанавливает его автоматически и идемпотентно:
+
+- если порты `7000`/`7001`/`7100` уже слушают (AirPlay работает), шаг пропускается без загрузок, изменений файлов и перезагрузки;
+- если установлен WhalePlay 1.4.4, а порты закрыты, значит вендорский `checkClientUpgrade` получил форсированное обновление (сейчас `1.5.13`), и `MyAirPlayInitService` не запускает нативный сервер. Скрипт скачивает официальный APK 1.5.13 с `cache.zeasn.tv`, сверяет SHA-256 `3ff024007d0b210e9b01bb90c178c4c98cac27135cd7d9209c62695c9dd7f84c`, ставит его поверх стокового 1.4.4 через `adb install -r` и перезагружает проектор;
+- APK подписан тем же вендорским сертификатом (`SHA-256 5daf4d71...`), что и стоковый WhalePlay, и имеет тот же `sharedUserId=android.uid.system`; `/system` не изменяется, обновление ставится в `/data/app`;
+- после перезагрузки скрипт проверяет активную версию WhalePlay и порты `7000`/`7001`/`7100`; если сервер не поднялся, перезапускает `MyAirPlayInitService` без флага `boot_start`;
+- если `com.zeasn.tv.cast` отсутствует, шаг пропускается с предупреждением.
+
+Проверено после перезагрузки: WhalePlay 1.5.13 запускается сам, mDNS анонсирует `_airplay._tcp` (`Whale TV(8BD8)`, порт `7001`) и `_raop._tcp` (порт `7000`), `/server-info` на `7001`/`7100` отвечает `200 OK` (`AirTunes/220.68`). Откатить обновление: `adb -s 192.168.50.85:5555 shell cmd package uninstall-system-updates com.zeasn.tv.cast`.
+
+Надёжность: скрипт не доверяет скачанному файлу без проверки SHA-256, не изменяет системный раздел и идемпотентен. Ограничение — URL и версия `1.5.13` зафиксированы в скрипте: если вендор уберёт файл с CDN или начнёт форсировать более новую версию, ссылку/хеш нужно будет обновить в репозитории (до этого скрипт сможет разово поднять AirPlay перезапуском сервиса).
+
 ## Как это работает
 
 1. **`/wx_intent` xbfile** (`com.xiaobaifile.tv.kls`, TCP `58888`) — push-демон xbfile позволяет запускать не-экспортируемые компоненты собственного пакета:
@@ -130,6 +148,8 @@ adb -s 192.168.50.85:5555 shell dumpsys package com.android.systemui | grep -E '
 4. **Окно подтверждения (`systemui-adb-consent.apk`)** — в прошивке нет штатного SystemUI, поэтому при новом ADB-ключе `AdbDebuggingManager` запускает `.usb.UsbDebuggingActivity` из установленного data-пакета `com.android.systemui`. Скрипт ставит этот APK по ADB сразу после проверки ключа. Прямой вызов скрытого `IAdbManager.allowDebugging` из непривилегированного приложения заблокирован hidden API; кнопки диалога через root-сервис `runshell` выполняют от UID 0 `service call adb 1 i32 1 s16 "$key"` (разрешить и сохранить) или `service call adb 2` (отклонить). `AdbDebuggingManager` сам обновляет `/data/misc/adb/adb_keys`/keystore и отвечает `adbd`. Окно не закрывается при обрыве `adb connect` (`finishOnCloseSystemDialogs=false`) и при уничтожении Activity отправляет отказ, чтобы очистить ожидающий запрос.
 5. **Google Cast** — `com.google.android.apps.mediashell` из Play Store на этой прошивке оказывается обычным data-приложением: его `CastReceiverService` вызывает `AudioManager.getDeviceVolumeBehavior`, получает `SecurityException` без `MODIFY_AUDIO_ROUTING` и аварийно завершается. Root-скрипт через `runshell` переносит оригинальный APK и `lib/` в `/data/misc/mediashell-priv`, делает symlink'и в `/system/system_ext/priv-app/MediaShell`, формирует `privapp-permissions` для всех запрошенных privileged-разрешений и перезагружает проектор. Перед любыми изменениями скрипт проверяет порты `8008`/`8009`: если Cast уже работает, ничего не трогает.
 
+6. **AirPlay (WhalePlay)** — в 1.4.4 `MyAirPlayInitService.init()` при `boot_start=true` вызывает `AppManager.checkClientUpgrade()`. Если сервер возвращает `force=true`, `MyAirPlayInitService$8.success()` не вызывает `sendStartInitService()`, поэтому `libaps.so` не регистрирует `_airplay._tcp`/`_raop._tcp` и не открывает порты `7000`/`7001`/`7100`. Обновление до `1.5.13` снимает форсированное обновление и возвращает штатный автозапуск AirPlay после каждой загрузки.
+
 ## Ограничения и предупреждения
 
 - Только для собственного устройства. Не выставляйте порты xbfile (`58888`, `2121`) и ADB (`5555`) в интернет.
@@ -137,4 +157,5 @@ adb -s 192.168.50.85:5555 shell dumpsys package com.android.systemui | grep -E '
 - Временные файлы (`/storage/emulated/0/k`, `root.sh`, `unlock.sh`, `cubelite_unlock.log`) удаляются после успеха; при ошибке остаются для диагностики.
 - `systemui-adb-consent.apk` рассчитан на эту прошивку с работающим `runshell` (запускается при загрузке). Без root-доступа кнопка «Разрешить» покажет «Служба ADB не приняла ответ». После `adb uninstall com.android.systemui` окно подтверждения исчезнет.
 - Включение Google Cast копирует ~190 МБ (`base.apk` + native-библиотеки `mediashell`) в `/data/misc/mediashell-priv` и создаёт symlink'и в `/system/system_ext/priv-app/MediaShell`; первое включение требует одной перезагрузки. Если Cast уже включён, скрипт не меняет систему и не перезагружает проектор. Облачная аутентификация Cast на несертифицированных устройствах может оставаться недоступной (`CastAuth ... 3p device`).
+- Обновление WhalePlay для AirPlay скачивает ~53 МБ (`1.5.13`) и при первом включении требует перезагрузки; при уже работающем AirPlay шаг пропускается. URL и SHA-256 зафиксированы для версии 1.5.13; при смене версии вендором потребуется обновить константы скрипта.
 - Никаких гарантий; используйте на свой риск. Лицензия: MIT (см. `LICENSE`).
