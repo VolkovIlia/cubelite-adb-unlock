@@ -1,8 +1,8 @@
 # CubeLite ADB Unlock
 
-Однокомандная разблокировка ADB по локальной сети для проектора **Everycom CubeLite Max** на HiSilicon Hi3751V560 (Android 12, стоковая прошивка с `com.xiaobaifile.tv.kls` и `/system/bin/runshell`), плюс минимальное окно подтверждения ADB для последующих подключений других компьютеров.
+Однокомандная разблокировка ADB по локальной сети для проектора **Everycom CubeLite Max** на HiSilicon Hi3751V560 (Android 12, стоковая прошивка с `com.xiaobaifile.tv.kls` и `/system/bin/runshell`), плюс минимальное окно подтверждения ADB для последующих подключений других компьютеров и включение штатного Google Cast.
 
-Не требует USB, SSH производителя, root на компьютере и перепрошивки. Скрипт сам добавляет ADB-ключ этого компьютера в `/data/misc/adb/adb_keys`, перезапускает `adbd` и устанавливает минимальное окно подтверждения `systemui-adb-consent.apk`. Другие компьютеры после этого авторизуются через окно на экране проектора.
+Не требует USB, SSH производителя, root на компьютере и перепрошивки. Скрипт сам добавляет ADB-ключ этого компьютера в `/data/misc/adb/adb_keys`, перезапускает `adbd`, устанавливает минимальное окно подтверждения `systemui-adb-consent.apk` и включает штатный Google Cast (Chromecast built-in). Другие компьютеры после этого авторизуются через окно на экране проектора.
 
 ## Проверено на
 
@@ -11,6 +11,7 @@
 - ADB по TCP `5555` (до запуска — `unauthorized`)
 - проверено после перезагрузки проектора (`adb reboot`): авторизация сохраняется без повторного запуска скрипта, а сам скрипт успешно работает после загрузки
 - окно подтверждения ADB: новый ключ → окно с отпечатком → «Разрешить» → `device` и `uid=2000(shell)`; отказ → повторный запрос; ключ сохраняется после `adb reboot`
+- Google Cast: `mediashell` включён как privileged `system_ext`, mDNS `_googlecast._tcp`, порты `8008`/`8009`, проверена трансляция видео и JPEG через Cast V2; повторный запуск при уже включённом Cast ничего не меняет
 
 ## Требования
 
@@ -18,6 +19,7 @@
 - Python 3.8+ (только стандартная библиотека).
 - Android platform-tools (`adb`) — для генерации/проверки ключа, установки окна подтверждения и дальнейшей работы. Скрипт ищет `adb` в `PATH` и стандартных путях SDK; можно указать `--adb /путь/к/adb`.
 - `systemui-adb-consent.apk` рядом со скриптом (уже в репозитории; можно указать другой путь через `--consent-apk`).
+- Для Google Cast: установленный `com.google.android.apps.mediashell` (Chromecast built-in из Play Store). Если его нет, шаг Google Cast пропускается; если Cast уже работает, скрипт ничего не меняет и не перезагружает проектор.
 - На компьютере нет существующего ADB-ключа? Скрипт создаст его через `adb keygen ~/.android/adbkey`, если файл `~/.android/adbkey.pub` отсутствует.
 - Если на компьютере включён firewall, разрешите входящий TCP на локальный HTTP-порт скрипта (по умолчанию случайный свободный; можно задать `--http-port`).
 
@@ -59,8 +61,12 @@ RESULT=OK
     uid=2000(shell) ... context=u:r:shell:s0
 [*] installing ADB consent UI: systemui-adb-consent.apk
 [+] ADB consent UI ready: com.android.systemui 12-cubelite-consent-3
+[*] checking Google Cast (Chromecast built-in)...
+[+] Google Cast enabled: com.google.android.apps.mediashell is privileged and ports 8008/8009 are open
 [+] DONE
 ```
+
+При первом включении Google Cast скрипт перезагружает проектор и ждёт возвращения ADB; при повторном запуске на уже настроенном проекторе выводится `[+] Google Cast already enabled (ports 8008/8009 open); skipping` без изменений и перезагрузки.
 
 После этого:
 
@@ -98,6 +104,18 @@ adb -s 192.168.50.85:5555 shell dumpsys package com.android.systemui | grep -E '
 
 Пакет ставится в `/data/app` (системный раздел не меняется), исходник лежит в `systemui-adb-consent/`. APK подписан сертификатом `CN=CubeLite SystemUI`, SHA-256 `0E:6A:E5:11:D3:5E:D0:65:2E:AA:AF:89:34:0B:4F:53:23:62:5D:C9:DC:FB:56:46:13:10:5C:C5:6F:67:A0:AB`. Удалить окно: `adb -s 192.168.50.85:5555 uninstall com.android.systemui`.
 
+## Google Cast (Chromecast built-in)
+
+Скрипт включает штатный Google Cast автоматически и идемпотентно:
+
+- если порты `8008`/`8009` уже слушают (Cast включён), шаг пропускается без изменений файлов и без перезагрузки;
+- если установленный из Play Store `com.google.android.apps.mediashell` не privileged и `CastReceiverService` падает с `Missing MODIFY_AUDIO_ROUTING or QUERY_AUDIO_STATE permissions`, скрипт копирует APK и native-библиотеки в `/data/misc/mediashell-priv`, регистрирует пакет как privileged в `/system/system_ext/priv-app/MediaShell` с allowlist `/system/etc/permissions/privapp-permissions-mediashell.xml` и перезагружает проектор;
+- если пакет уже privileged, но Cast не слушает, скрипт перезапускает проектор без переписывания системных файлов;
+- если `mediashell` отсутствует, шаг пропускается с предупреждением;
+- уже существующий системный Cast-пакет, не являющийся privileged, не перезаписывается, чтобы не создать конфликт.
+
+После включения работают Cast V2 (`8009`), HTTP/DIAL/eureka (`8008`), mDNS `_googlecast._tcp` и Default Media Receiver; проверена трансляция видео H.264/AAC и JPEG-картинки с ноутбука. С телефона: Google Home / «Трансляция экрана» / Cast в приложении → выбрать `HiDPTAndroid Hi3751V560`. На несертифицированном устройстве возможны сообщения `CastAuth feature is disabled on this 3p device` или «Недоверенное устройство» — это ограничение сертификации Google Cast, локальный приёмник при этом работает.
+
 ## Как это работает
 
 1. **`/wx_intent` xbfile** (`com.xiaobaifile.tv.kls`, TCP `58888`) — push-демон xbfile позволяет запускать не-экспортируемые компоненты собственного пакета:
@@ -110,6 +128,7 @@ adb -s 192.168.50.85:5555 shell dumpsys package com.android.systemui | grep -E '
    
    xbfile может менять `vendor.zvt.*`; после установки флага в `1` команда выполняется от root. Root-скрипт копирует публичный ADB-ключ в `/data/misc/adb/adb_keys`, выставляет `system:shell`, `0640`, возвращает SELinux-контекст `adb_keys_file` и перезапускает `adbd` (`kill -9 $(pidof adbd)`).
 4. **Окно подтверждения (`systemui-adb-consent.apk`)** — в прошивке нет штатного SystemUI, поэтому при новом ADB-ключе `AdbDebuggingManager` запускает `.usb.UsbDebuggingActivity` из установленного data-пакета `com.android.systemui`. Скрипт ставит этот APK по ADB сразу после проверки ключа. Прямой вызов скрытого `IAdbManager.allowDebugging` из непривилегированного приложения заблокирован hidden API; кнопки диалога через root-сервис `runshell` выполняют от UID 0 `service call adb 1 i32 1 s16 "$key"` (разрешить и сохранить) или `service call adb 2` (отклонить). `AdbDebuggingManager` сам обновляет `/data/misc/adb/adb_keys`/keystore и отвечает `adbd`. Окно не закрывается при обрыве `adb connect` (`finishOnCloseSystemDialogs=false`) и при уничтожении Activity отправляет отказ, чтобы очистить ожидающий запрос.
+5. **Google Cast** — `com.google.android.apps.mediashell` из Play Store на этой прошивке оказывается обычным data-приложением: его `CastReceiverService` вызывает `AudioManager.getDeviceVolumeBehavior`, получает `SecurityException` без `MODIFY_AUDIO_ROUTING` и аварийно завершается. Root-скрипт через `runshell` переносит оригинальный APK и `lib/` в `/data/misc/mediashell-priv`, делает symlink'и в `/system/system_ext/priv-app/MediaShell`, формирует `privapp-permissions` для всех запрошенных privileged-разрешений и перезагружает проектор. Перед любыми изменениями скрипт проверяет порты `8008`/`8009`: если Cast уже работает, ничего не трогает.
 
 ## Ограничения и предупреждения
 
@@ -117,4 +136,5 @@ adb -s 192.168.50.85:5555 shell dumpsys package com.android.systemui | grep -E '
 - Используются отладочные механизмы вендорской прошивки; на другой версии прошивки или после исправления уязвимостей скрипт может не сработать.
 - Временные файлы (`/storage/emulated/0/k`, `root.sh`, `unlock.sh`, `cubelite_unlock.log`) удаляются после успеха; при ошибке остаются для диагностики.
 - `systemui-adb-consent.apk` рассчитан на эту прошивку с работающим `runshell` (запускается при загрузке). Без root-доступа кнопка «Разрешить» покажет «Служба ADB не приняла ответ». После `adb uninstall com.android.systemui` окно подтверждения исчезнет.
+- Включение Google Cast копирует ~190 МБ (`base.apk` + native-библиотеки `mediashell`) в `/data/misc/mediashell-priv` и создаёт symlink'и в `/system/system_ext/priv-app/MediaShell`; первое включение требует одной перезагрузки. Если Cast уже включён, скрипт не меняет систему и не перезагружает проектор. Облачная аутентификация Cast на несертифицированных устройствах может оставаться недоступной (`CastAuth ... 3p device`).
 - Никаких гарантий; используйте на свой риск. Лицензия: MIT (см. `LICENSE`).

@@ -13,6 +13,10 @@ Chain:
   4. The minimal com.android.systemui ADB approval dialog bundled next to
      this script is installed over ADB, so future computers can authorize
      themselves from the projector screen without running this script.
+  5. If Chromecast built-in (com.google.android.apps.mediashell) is present
+     but not privileged, it is registered in system_ext with its privileged
+     permission allowlist so the Cast receiver stops crashing on Android 12.
+     If Google Cast is already running, this step is skipped without changes.
 
 Requires Python 3 (stdlib only) and, for verification/usage, Android platform-tools.
 """
@@ -26,6 +30,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.request
@@ -38,6 +43,9 @@ FTP_PORT = 2121
 ADB_PORT = 5555
 DEFAULT_HOST = "192.168.50.85"
 CONSENT_APK = "systemui-adb-consent.apk"
+MEDIASHELL_PACKAGE = "com.google.android.apps.mediashell"
+CAST_HTTP_PORT = 8008
+CAST_V2_PORT = 8009
 
 ROOT_SH = r"""#!/system/bin/sh
 exec > /data/local/tmp/rootlog 2>&1
@@ -97,6 +105,66 @@ fi
 setprop vendor.zvt.patch_zvt_config_sh ''
 setprop vendor.zvt.runshell_config_flag 0
 exit 0
+"""
+
+
+CAST_SETUP_SH = r"""#!/system/bin/sh
+LOG=/data/local/tmp/cubelite_cast_setup.log
+exec > "$LOG" 2>&1
+trap 'chmod 644 "$LOG" 2>/dev/null' 0
+set -x
+SRC="$(/system/bin/pm path com.google.android.apps.mediashell 2>/dev/null | head -n 1)"
+SRC="${SRC#package:}"
+if [ ! -f "$SRC" ]; then
+    echo "CAST_SETUP_ERR=no_base_apk"
+    exit 20
+fi
+DIR="${SRC%/*}"
+if [ ! -d "$DIR/lib" ]; then
+    echo "CAST_SETUP_ERR=no_native_libs"
+    exit 21
+fi
+mkdir -p /data/misc/mediashell-priv || { echo "CAST_SETUP_ERR=mkdir_priv"; exit 22; }
+cp "$SRC" /data/misc/mediashell-priv/mediashell-base.apk || { echo "CAST_SETUP_ERR=copy_apk"; exit 23; }
+rm -rf /data/misc/mediashell-priv/lib
+cp -a "$DIR/lib" /data/misc/mediashell-priv/lib || { echo "CAST_SETUP_ERR=copy_lib"; exit 24; }
+chown -R root:root /data/misc/mediashell-priv || { echo "CAST_SETUP_ERR=chown_priv"; exit 25; }
+chmod 755 /data/misc/mediashell-priv
+chmod 644 /data/misc/mediashell-priv/mediashell-base.apk
+chmod -R a+rX /data/misc/mediashell-priv/lib
+if ! mount -o remount,rw /; then
+    echo "CAST_SETUP_ERR=remount_rw"
+    exit 26
+fi
+mkdir -p /system/system_ext/priv-app/MediaShell || { mount -o remount,ro / 2>/dev/null; echo "CAST_SETUP_ERR=mkdir_system"; exit 27; }
+chmod 755 /system/system_ext/priv-app/MediaShell
+ln -sfn /data/misc/mediashell-priv/mediashell-base.apk /system/system_ext/priv-app/MediaShell/MediaShell.apk || { mount -o remount,ro / 2>/dev/null; echo "CAST_SETUP_ERR=symlink_apk"; exit 28; }
+ln -sfn /data/misc/mediashell-priv/lib /system/system_ext/priv-app/MediaShell/lib || { mount -o remount,ro / 2>/dev/null; echo "CAST_SETUP_ERR=symlink_lib"; exit 29; }
+cp /data/local/tmp/cubelite_cast_allowlist.xml /system/etc/permissions/privapp-permissions-mediashell.xml || { mount -o remount,ro / 2>/dev/null; echo "CAST_SETUP_ERR=copy_allowlist"; exit 30; }
+chown root:root /system/etc/permissions/privapp-permissions-mediashell.xml
+chmod 644 /system/etc/permissions/privapp-permissions-mediashell.xml
+restorecon -R /system/system_ext/priv-app/MediaShell /system/etc/permissions/privapp-permissions-mediashell.xml 2>/dev/null
+sync
+mount -o remount,ro / 2>/dev/null || true
+echo "CAST_SETUP_OK"
+"""
+
+CAST_ALLOWLIST_SH = r"""#!/system/bin/sh
+LOG=/data/local/tmp/cubelite_cast_setup.log
+exec > "$LOG" 2>&1
+trap 'chmod 644 "$LOG" 2>/dev/null' 0
+set -x
+if ! mount -o remount,rw /; then
+    echo "CAST_ALLOWLIST_ERR=remount_rw"
+    exit 40
+fi
+cp /data/local/tmp/cubelite_cast_allowlist.xml /system/etc/permissions/privapp-permissions-mediashell.xml || { mount -o remount,ro / 2>/dev/null; echo "CAST_ALLOWLIST_ERR=copy_allowlist"; exit 41; }
+chown root:root /system/etc/permissions/privapp-permissions-mediashell.xml
+chmod 644 /system/etc/permissions/privapp-permissions-mediashell.xml
+restorecon /system/etc/permissions/privapp-permissions-mediashell.xml 2>/dev/null
+sync
+mount -o remount,ro / 2>/dev/null || true
+echo "CAST_ALLOWLIST_OK"
 """
 
 
@@ -338,6 +406,313 @@ def install_consent_ui(adb, host, port, apk_path, timeout=60):
     log(f"[+] ADB consent UI ready: com.android.systemui {version}")
 
 
+def adb_shell(adb, serial, command, timeout=15):
+    return subprocess.run(
+        [adb, "-s", serial, "shell", command],
+        capture_output=True, text=True, timeout=timeout,
+    )
+
+
+def package_state(adb, serial, package):
+    res = adb_shell(adb, serial, f"dumpsys package {package}", timeout=20)
+    out = res.stdout
+    if res.returncode != 0 or "codePath=" not in out:
+        return None
+    priv_m = re.search(r"privateFlags=\[([^\]]*)\]", out)
+    flags_m = re.search(r"pkgFlags=\[([^\]]*)\]", out)
+    stopped_m = re.search(r"User 0:[^\n]*stopped=(true|false)", out)
+    code_paths = re.findall(r"^\s*codePath=(\S+)", out, re.M)
+    return {
+        "privileged": "PRIVILEGED" in (priv_m.group(1) if priv_m else ""),
+        "system_flag": "SYSTEM" in (flags_m.group(1) if flags_m else ""),
+        "system_path": any(
+            p.startswith(("/system/", "/product/", "/vendor/", "/system_ext/"))
+            for p in code_paths
+        ),
+        "modify_audio_routing": bool(
+            re.search(r"android\.permission\.MODIFY_AUDIO_ROUTING:\s*granted=true", out)
+        ),
+        "stopped": bool(stopped_m and stopped_m.group(1) == "true"),
+        "code_paths": code_paths,
+    }
+
+
+def build_cast_allowlist(adb, serial):
+    pkg = adb_shell(adb, serial, f"dumpsys package {MEDIASHELL_PACKAGE}", timeout=20)
+    requested = []
+    in_req = False
+    for line in pkg.stdout.splitlines():
+        if re.match(r"^\s*requested permissions:\s*$", line):
+            in_req = True
+            continue
+        if in_req:
+            if re.match(r"^\s*(install|runtime) permissions:\s*$", line):
+                break
+            m = re.match(r"^\s+(\S+)\s*$", line)
+            if m:
+                requested.append(m.group(1))
+            elif not line.strip():
+                break
+
+    perms_res = adb_shell(adb, serial, "pm list permissions -f", timeout=30)
+    protection = {}
+    current = None
+    for line in perms_res.stdout.splitlines():
+        m = re.search(r"\+ permission:(\S+)", line)
+        if m:
+            current = m.group(1)
+            continue
+        m = re.search(r"protectionLevel:(\S+)", line)
+        if m and current:
+            protection[current] = m.group(1)
+            current = None
+
+    allowed = sorted(
+        p for p in requested
+        if p.startswith("android.permission.") and "privileged" in protection.get(p, "")
+    )
+    if (
+        "android.permission.MODIFY_AUDIO_ROUTING" in requested
+        and "android.permission.MODIFY_AUDIO_ROUTING" not in allowed
+    ):
+        allowed.append("android.permission.MODIFY_AUDIO_ROUTING")
+        allowed.sort()
+    if not allowed:
+        raise SystemExit(
+            "could not determine privileged permissions for Chromecast built-in"
+        )
+    lines = [
+        '<?xml version="1.0" encoding="utf-8"?>',
+        "<permissions>",
+        f'    <privapp-permissions package="{MEDIASHELL_PACKAGE}">',
+    ]
+    lines.extend(f'        <permission name="{p}"/>' for p in allowed)
+    lines.extend([
+        "    </privapp-permissions>",
+        "</permissions>",
+        "",
+    ])
+    return "\n".join(lines), allowed
+
+
+def run_root_script(adb, serial, script_text, allowlist_xml, marker, timeout=180):
+    with tempfile.TemporaryDirectory(prefix="cubelite_cast_") as td:
+        script_path = Path(td) / "cast_setup.sh"
+        xml_path = Path(td) / "allowlist.xml"
+        script_path.write_text(script_text, encoding="utf-8")
+        xml_path.write_text(allowlist_xml, encoding="utf-8")
+        for local_path, remote_path in (
+            (script_path, "/data/local/tmp/cubelite_cast_setup.sh"),
+            (xml_path, "/data/local/tmp/cubelite_cast_allowlist.xml"),
+        ):
+            r = subprocess.run(
+                [adb, "-s", serial, "push", str(local_path), remote_path],
+                capture_output=True, text=True, timeout=30,
+            )
+            if r.returncode != 0:
+                raise SystemExit(
+                    f"failed to push {remote_path}: {r.stderr.strip() or r.stdout.strip()}"
+                )
+
+    trigger = (
+        "chmod 644 /data/local/tmp/cubelite_cast_setup.sh "
+        "/data/local/tmp/cubelite_cast_allowlist.xml && "
+        "setprop vendor.zvt.patch_zvt_config_sh 'sh /data/local/tmp/cubelite_cast_setup.sh' && "
+        "setprop vendor.zvt.runshell_config_flag 0 && "
+        "setprop vendor.zvt.runshell_config_flag 1"
+    )
+    r = adb_shell(adb, serial, trigger, timeout=20)
+    if r.returncode != 0:
+        raise SystemExit(
+            f"failed to trigger Google Cast root setup: {r.stderr.strip() or r.stdout.strip()}"
+        )
+
+    deadline = time.time() + timeout
+    log_text = ""
+    ok = False
+    try:
+        while time.time() < deadline:
+            r = adb_shell(
+                adb, serial,
+                "cat /data/local/tmp/cubelite_cast_setup.log 2>/dev/null",
+                timeout=10,
+            )
+            log_text = r.stdout if r.returncode == 0 else ""
+            if marker in log_text:
+                ok = True
+                break
+            if "CAST_SETUP_ERR=" in log_text or "CAST_ALLOWLIST_ERR=" in log_text:
+                break
+            time.sleep(1.0)
+    finally:
+        adb_shell(
+            adb, serial,
+            "rm -f /data/local/tmp/cubelite_cast_setup.sh "
+            "/data/local/tmp/cubelite_cast_allowlist.xml "
+            "/data/local/tmp/cubelite_cast_setup.log",
+            timeout=10,
+        )
+    if not ok:
+        tail = "\n".join(log_text.strip().splitlines()[-25:])
+        raise SystemExit(
+            f"Google Cast root setup failed (marker {marker} not found):\n{tail}"
+        )
+
+
+def wait_cast_ports(host, timeout=30):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if tcp_open(host, CAST_HTTP_PORT, 0.7) and tcp_open(host, CAST_V2_PORT, 0.7):
+            return True
+        time.sleep(0.5)
+    return False
+
+
+def reboot_and_wait(adb, host, port, timeout=180):
+    serial = f"{host}:{port}"
+    log("[*] rebooting projector to activate Google Cast...")
+    try:
+        subprocess.run(
+            [adb, "-s", serial, "reboot"],
+            capture_output=True, text=True, timeout=15,
+        )
+    except subprocess.TimeoutExpired:
+        pass
+    time.sleep(3)
+    deadline = time.time() + timeout
+    attempt = 0
+    while time.time() < deadline:
+        attempt += 1
+        try:
+            if attempt % 3 == 0:
+                subprocess.run(
+                    [adb, "disconnect", serial],
+                    capture_output=True, text=True, timeout=8,
+                )
+            subprocess.run(
+                [adb, "connect", serial],
+                capture_output=True, text=True, timeout=10,
+            )
+            devices = subprocess.run(
+                [adb, "devices"], capture_output=True, text=True, timeout=10,
+            ).stdout
+            if re.search(rf"^{re.escape(serial)}\s+device\b", devices, re.M):
+                boot = subprocess.run(
+                    [adb, "-s", serial, "shell", "getprop", "sys.boot_completed"],
+                    capture_output=True, text=True, timeout=10,
+                )
+                if boot.returncode == 0 and boot.stdout.strip() == "1":
+                    log("[+] projector rebooted and ADB is back")
+                    return True
+        except subprocess.TimeoutExpired:
+            pass
+        time.sleep(2.0)
+    return False
+
+
+def kickstart_mediashell(adb, serial):
+    adb_shell(adb, serial, f"pm enable --user 0 {MEDIASHELL_PACKAGE}", timeout=15)
+    adb_shell(
+        adb, serial,
+        "am start -n com.google.android.apps.mediashell/.settings.CastSettingsActivity",
+        timeout=15,
+    )
+    time.sleep(1.0)
+    adb_shell(adb, serial, "input keyevent KEYCODE_HOME", timeout=10)
+
+
+def enable_google_cast(adb, host, port, timeout=180):
+    serial = f"{host}:{port}"
+    log("[*] checking Google Cast (Chromecast built-in)...")
+    info = package_state(adb, serial, MEDIASHELL_PACKAGE)
+    if info is None:
+        log(f"[!] {MEDIASHELL_PACKAGE} is not installed; skipping Google Cast setup")
+        return False
+    if tcp_open(host, CAST_HTTP_PORT, 0.7) and tcp_open(host, CAST_V2_PORT, 0.7):
+        log(
+            f"[+] Google Cast already enabled (ports {CAST_HTTP_PORT}/{CAST_V2_PORT} open); skipping"
+        )
+        return True
+
+    if info["privileged"] and info["modify_audio_routing"]:
+        log("[*] Google Cast package is privileged; waiting for receiver ports...")
+        if wait_cast_ports(host, timeout=20):
+            log("[+] Google Cast already enabled; skipping")
+            return True
+        kickstart_mediashell(adb, serial)
+        if not reboot_and_wait(adb, host, port, timeout=timeout):
+            raise SystemExit("projector did not return after Google Cast reboot")
+        if wait_cast_ports(host, timeout=30):
+            log("[+] Google Cast enabled")
+            return True
+        log(
+            f"[!] Google Cast receiver did not open ports {CAST_HTTP_PORT}/{CAST_V2_PORT}"
+        )
+        return False
+
+    allowlist_xml, allowed = build_cast_allowlist(adb, serial)
+    log(f"[*] Google Cast privileged allowlist: {len(allowed)} permissions")
+
+    if info["privileged"]:
+        log("[*] Google Cast is privileged but MODIFY_AUDIO_ROUTING is missing; adding allowlist...")
+        run_root_script(
+            adb, serial, CAST_ALLOWLIST_SH, allowlist_xml,
+            "CAST_ALLOWLIST_OK", timeout=60,
+        )
+        kickstart_mediashell(adb, serial)
+        if not reboot_and_wait(adb, host, port, timeout=timeout):
+            raise SystemExit("projector did not return after Google Cast allowlist reboot")
+        info = package_state(adb, serial, MEDIASHELL_PACKAGE)
+        if not info or not info["privileged"] or not info["modify_audio_routing"]:
+            raise SystemExit(
+                "Google Cast allowlist was installed but privileged permissions did not apply after reboot"
+            )
+        if not wait_cast_ports(host, timeout=30):
+            log(
+                f"[!] Google Cast receiver did not open ports {CAST_HTTP_PORT}/{CAST_V2_PORT}"
+            )
+            return False
+        log(f"[+] Google Cast enabled: ports {CAST_HTTP_PORT}/{CAST_V2_PORT} are open")
+        return True
+
+    own_path = any(
+        p.startswith("/system/system_ext/priv-app/MediaShell")
+        for p in info["code_paths"]
+    )
+    if (info["system_flag"] or info["system_path"]) and not own_path:
+        log(
+            f"[!] {MEDIASHELL_PACKAGE} is already a system package but not privileged; "
+            "skipping Google Cast setup to avoid conflicts"
+        )
+        return False
+
+    log(
+        f"[*] enabling Google Cast: installing {MEDIASHELL_PACKAGE} as privileged system_ext app..."
+    )
+    run_root_script(
+        adb, serial, CAST_SETUP_SH, allowlist_xml,
+        "CAST_SETUP_OK", timeout=timeout,
+    )
+    kickstart_mediashell(adb, serial)
+    if not reboot_and_wait(adb, host, port, timeout=timeout):
+        raise SystemExit("projector did not return after reboot to activate Google Cast")
+    info = package_state(adb, serial, MEDIASHELL_PACKAGE)
+    if not info or not info["privileged"] or not info["modify_audio_routing"]:
+        raise SystemExit(
+            "Google Cast package did not become privileged after reboot"
+        )
+    if not wait_cast_ports(host, timeout=30):
+        log(
+            f"[!] Google Cast package is privileged but ports {CAST_HTTP_PORT}/{CAST_V2_PORT} are not listening"
+        )
+        return False
+    log(
+        f"[+] Google Cast enabled: {MEDIASHELL_PACKAGE} is privileged and ports "
+        f"{CAST_HTTP_PORT}/{CAST_V2_PORT} are open"
+    )
+    return True
+
+
 def main():
     ap = argparse.ArgumentParser(
         description="Разблокировать ADB на Everycom CubeLite Max (Hi3751V560) по сети."
@@ -494,6 +869,7 @@ def main():
             log(f"    adb connect {host}:{args.adb_port}")
             log("    adb devices")
             log(f"[!] ADB consent UI was not installed; install manually: adb install -r {consent_apk}")
+            log("[!] Google Cast setup was not attempted (adb binary not found)")
             return 0
 
         if not verify_adb(adb, host, args.adb_port, timeout=15):
@@ -503,6 +879,7 @@ def main():
             )
 
         install_consent_ui(adb, host, args.adb_port, consent_apk)
+        enable_google_cast(adb, host, args.adb_port)
         log("[+] DONE")
         return 0
     finally:
