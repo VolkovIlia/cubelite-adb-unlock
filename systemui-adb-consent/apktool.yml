@@ -1,0 +1,21 @@
+version: 2.11.1
+apkFileName: SystemUI.apk
+isFrameworkApk: false
+usesFramework:
+  ids:
+  - 1
+  tag: null
+sdkInfo:
+  minSdkVersion: 31
+  targetSdkVersion: 31
+packageInfo:
+  forcedPackageId: 0
+  renameManifestPackage: null
+versionInfo:
+  versionCode: 32
+  versionName: 12-cubelite-consent-3
+sharedLibrary: false
+sparseResources: false
+compactEntries: false
+doNotCompress:
+- arsc

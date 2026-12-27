@@ -1,0 +1,6 @@
+CubeLite LAB 02. ADB confirmation module for Android 12.
+Derived from the Android Open Source Project (Copyright 2012 The Android Open Source Project).
+https://android.googlesource.com/platform/frameworks/base/+/refs/tags/android-12.0.0_r1/packages/SystemUI/src/com/android/systemui/usb/UsbDebuggingActivity.java
+Apache License 2.0. Modified activity, manifest and TV user interface.
+Only a manual single-session confirmation is supported. This is not a full SystemUI build.
+No endorsement from Google, ZVT or Everycom is implied.
