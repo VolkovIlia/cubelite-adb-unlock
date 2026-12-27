@@ -9,6 +9,7 @@
 - Everycom CubeLite Max / `Hi3751V560` / Android 12
 - сборка `eng.eng_00.20260623.095907`, `persist.zvt.modelname=A12ZVTHI560CP_DPLS_518_B_Zeasn_128G_Everycom`
 - ADB по TCP `5555` (до запуска — `unauthorized`)
+- проверено после перезагрузки проектора (`adb reboot`): авторизация сохраняется без повторного запуска скрипта, а сам скрипт успешно работает после загрузки
 
 ## Требования
 

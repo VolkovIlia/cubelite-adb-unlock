@@ -335,11 +335,13 @@ def main():
         key_bytes += b"\n"
     log(f"[*] target={host}, key={key_path} ({len(key_bytes)} bytes)")
 
-    if not wait_tcp(host, args.wx_port, timeout=min(args.timeout, 5.0)):
-        raise SystemExit(
-            f"/wx_intent port {args.wx_port} is closed on {host}. "
-            "Is the projector powered on and on the same network?"
-        )
+    if not tcp_open(host, args.wx_port):
+        log(f"[*] waiting for xbfile /wx_intent on {host}:{args.wx_port} (up to 30s)...")
+        if not wait_tcp(host, args.wx_port, timeout=max(args.timeout, 30.0)):
+            raise SystemExit(
+                f"/wx_intent port {args.wx_port} is closed on {host}. "
+                "Is the projector powered on, booted and on the same network?"
+            )
 
     wx = WxClient(host, args.wx_port, args.timeout)
 
