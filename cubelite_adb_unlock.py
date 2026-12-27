@@ -10,6 +10,9 @@ Chain:
      vendor.zvt.patch_zvt_config_sh / vendor.zvt.runshell_config_flag.
      It writes this computer's ADB public key to /data/misc/adb/adb_keys,
      fixes owner/mode/SELinux label and restarts adbd.
+  4. The minimal com.android.systemui ADB approval dialog bundled next to
+     this script is installed over ADB, so future computers can authorize
+     themselves from the projector screen without running this script.
 
 Requires Python 3 (stdlib only) and, for verification/usage, Android platform-tools.
 """
@@ -34,6 +37,7 @@ WX_PORT = 58888
 FTP_PORT = 2121
 ADB_PORT = 5555
 DEFAULT_HOST = "192.168.50.85"
+CONSENT_APK = "systemui-adb-consent.apk"
 
 ROOT_SH = r"""#!/system/bin/sh
 exec > /data/local/tmp/rootlog 2>&1
@@ -306,6 +310,34 @@ def verify_adb(adb, host, port, timeout=15):
     return False
 
 
+def install_consent_ui(adb, host, port, apk_path, timeout=60):
+    serial = f"{host}:{port}"
+    log(f"[*] installing ADB consent UI: {apk_path.name}")
+    res = subprocess.run(
+        [adb, "-s", serial, "install", "-r", str(apk_path)],
+        capture_output=True, text=True, timeout=timeout,
+    )
+    out = "\n".join(
+        part.strip() for part in (res.stdout, res.stderr) if part and part.strip()
+    )
+    if res.returncode != 0 or "Success" not in out:
+        if out:
+            log(out)
+        raise SystemExit(f"failed to install ADB consent UI APK on {serial}")
+
+    pkg = subprocess.run(
+        [adb, "-s", serial, "shell", "dumpsys", "package", "com.android.systemui"],
+        capture_output=True, text=True, timeout=15,
+    )
+    if "com.android.systemui" not in pkg.stdout:
+        raise SystemExit(
+            "ADB consent UI APK installed but package com.android.systemui was not found"
+        )
+    m = re.search(r"versionName=(\S+)", pkg.stdout)
+    version = m.group(1) if m else "unknown"
+    log(f"[+] ADB consent UI ready: com.android.systemui {version}")
+
+
 def main():
     ap = argparse.ArgumentParser(
         description="Разблокировать ADB на Everycom CubeLite Max (Hi3751V560) по сети."
@@ -321,12 +353,21 @@ def main():
     ap.add_argument("--http-port", type=int, default=0,
                     help="локальный порт HTTP для DownloadService (0 = случайный свободный)")
     ap.add_argument("--adb", default=None, help="путь к adb (по умолчанию ищется в PATH/SDK)")
+    ap.add_argument("--consent-apk",
+                    default=str(Path(__file__).resolve().parent / CONSENT_APK),
+                    help="APK окна подтверждения ADB (по умолчанию рядом со скриптом)")
     ap.add_argument("--timeout", type=float, default=10.0, help="таймаут сетевых шагов, сек")
     args = ap.parse_args()
 
     host = args.host
     adb = find_adb(args.adb)
     key_path = Path(args.key).expanduser()
+    consent_apk = Path(args.consent_apk).expanduser()
+    if not consent_apk.is_file():
+        raise SystemExit(
+            f"ADB consent UI APK not found: {consent_apk}\n"
+            f"Keep {CONSENT_APK} next to {Path(__file__).name} or pass --consent-apk PATH."
+        )
     ensure_default_key(key_path, adb)
     key_bytes = key_path.read_bytes()
     if not key_bytes.strip():
@@ -452,6 +493,7 @@ def main():
             log("[!] adb binary not found; verify manually:")
             log(f"    adb connect {host}:{args.adb_port}")
             log("    adb devices")
+            log(f"[!] ADB consent UI was not installed; install manually: adb install -r {consent_apk}")
             return 0
 
         if not verify_adb(adb, host, args.adb_port, timeout=15):
@@ -460,6 +502,7 @@ def main():
                 f"Check /data/misc/adb/adb_keys and adbd, then run `adb connect {host}:{args.adb_port}`."
             )
 
+        install_consent_ui(adb, host, args.adb_port, consent_apk)
         log("[+] DONE")
         return 0
     finally:

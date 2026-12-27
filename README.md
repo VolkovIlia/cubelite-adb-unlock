@@ -2,7 +2,7 @@
 
 Однокомандная разблокировка ADB по локальной сети для проектора **Everycom CubeLite Max** на HiSilicon Hi3751V560 (Android 12, стоковая прошивка с `com.xiaobaifile.tv.kls` и `/system/bin/runshell`), плюс минимальное окно подтверждения ADB для последующих подключений других компьютеров.
 
-Не требует USB, SSH производителя, root на компьютере и перепрошивки. Скрипт сам добавляет ADB-ключ этого компьютера в `/data/misc/adb/adb_keys` и перезапускает `adbd`. После установки `systemui-adb-consent.apk` другие компьютеры авторизуются через штатное окно на экране проектора.
+Не требует USB, SSH производителя, root на компьютере и перепрошивки. Скрипт сам добавляет ADB-ключ этого компьютера в `/data/misc/adb/adb_keys`, перезапускает `adbd` и устанавливает минимальное окно подтверждения `systemui-adb-consent.apk`. Другие компьютеры после этого авторизуются через окно на экране проектора.
 
 ## Проверено на
 
@@ -16,7 +16,8 @@
 
 - Компьютер и проектор в одной локальной сети.
 - Python 3.8+ (только стандартная библиотека).
-- Android platform-tools (`adb`) — для генерации/проверки ключа и дальнейшей работы. Скрипт ищет `adb` в `PATH` и стандартных путях SDK; можно указать `--adb /путь/к/adb`.
+- Android platform-tools (`adb`) — для генерации/проверки ключа, установки окна подтверждения и дальнейшей работы. Скрипт ищет `adb` в `PATH` и стандартных путях SDK; можно указать `--adb /путь/к/adb`.
+- `systemui-adb-consent.apk` рядом со скриптом (уже в репозитории; можно указать другой путь через `--consent-apk`).
 - На компьютере нет существующего ADB-ключа? Скрипт создаст его через `adb keygen ~/.android/adbkey`, если файл `~/.android/adbkey.pub` отсутствует.
 - Если на компьютере включён firewall, разрешите входящий TCP на локальный HTTP-порт скрипта (по умолчанию случайный свободный; можно задать `--http-port`).
 
@@ -44,6 +45,7 @@ python3 cubelite_adb_unlock.py --host 192.168.50.85 --adb ~/Android/Sdk/platform
 --ftp-port PORT    порт SwiFTP xbfile (2121)
 --adb-port PORT    порт adbd (5555)
 --adb PATH         путь к adb
+--consent-apk PATH  APK окна подтверждения (по умолчанию рядом со скриптом)
 ```
 
 Успешный запуск заканчивается:
@@ -55,6 +57,8 @@ RESULT=OK
     connected to 192.168.50.85:5555
     192.168.50.85:5555     device product:Hi3751V560_DMOB model:HiDPTAndroid_Hi3751V350 device:Hi3751V560
     uid=2000(shell) ... context=u:r:shell:s0
+[*] installing ADB consent UI: systemui-adb-consent.apk
+[+] ADB consent UI ready: com.android.systemui 12-cubelite-consent-3
 [+] DONE
 ```
 
@@ -66,11 +70,11 @@ adb devices -l
 adb -s 192.168.50.85:5555 shell id
 ```
 
-Ключ сохраняется в `/data/misc/adb/adb_keys`, поэтому авторизация переживает перезапуск `adbd` и перезагрузку проектора. Скрипт **перезаписывает** `/data/misc/adb/adb_keys` ключом текущего компьютера; он нужен только для первого компьютера (или восстановления доступа). Для остальных компьютеров установите окно подтверждения — см. раздел ниже.
+Ключ сохраняется в `/data/misc/adb/adb_keys`, поэтому авторизация переживает перезапуск `adbd` и перезагрузку проектора. Скрипт **перезаписывает** `/data/misc/adb/adb_keys` ключом текущего компьютера; он нужен только для первого компьютера (или восстановления доступа). Окно подтверждения для остальных компьютеров скрипт устанавливает автоматически — см. раздел ниже.
 
 ## Окно подтверждения ADB для других компьютеров
 
-После однократной разблокировки установите на проектор минимальный пакет `com.android.systemui` с диалогом подтверждения:
+Скрипт сам устанавливает/обновляет `systemui-adb-consent.apk` после успешной разблокировки; отдельно ставить APK не нужно. Ручная команда нужна только для восстановления или диагностики:
 
 ```bash
 adb -s 192.168.50.85:5555 install -r systemui-adb-consent.apk
@@ -105,7 +109,7 @@ adb -s 192.168.50.85:5555 shell dumpsys package com.android.systemui | grep -E '
    - `vendor.zvt.runshell_config_flag` — флаг запуска.
    
    xbfile может менять `vendor.zvt.*`; после установки флага в `1` команда выполняется от root. Root-скрипт копирует публичный ADB-ключ в `/data/misc/adb/adb_keys`, выставляет `system:shell`, `0640`, возвращает SELinux-контекст `adb_keys_file` и перезапускает `adbd` (`kill -9 $(pidof adbd)`).
-4. **Окно подтверждения (`systemui-adb-consent.apk`)** — в прошивке нет штатного SystemUI, поэтому при новом ADB-ключе `AdbDebuggingManager` запускает `.usb.UsbDebuggingActivity` из установленного data-пакета `com.android.systemui`. Прямой вызов скрытого `IAdbManager.allowDebugging` из непривилегированного приложения заблокирован hidden API; кнопки диалога через root-сервис `runshell` выполняют от UID 0 `service call adb 1 i32 1 s16 "$key"` (разрешить и сохранить) или `service call adb 2` (отклонить). `AdbDebuggingManager` сам обновляет `/data/misc/adb/adb_keys`/keystore и отвечает `adbd`. Окно не закрывается при обрыве `adb connect` (`finishOnCloseSystemDialogs=false`) и при уничтожении Activity отправляет отказ, чтобы очистить ожидающий запрос.
+4. **Окно подтверждения (`systemui-adb-consent.apk`)** — в прошивке нет штатного SystemUI, поэтому при новом ADB-ключе `AdbDebuggingManager` запускает `.usb.UsbDebuggingActivity` из установленного data-пакета `com.android.systemui`. Скрипт ставит этот APK по ADB сразу после проверки ключа. Прямой вызов скрытого `IAdbManager.allowDebugging` из непривилегированного приложения заблокирован hidden API; кнопки диалога через root-сервис `runshell` выполняют от UID 0 `service call adb 1 i32 1 s16 "$key"` (разрешить и сохранить) или `service call adb 2` (отклонить). `AdbDebuggingManager` сам обновляет `/data/misc/adb/adb_keys`/keystore и отвечает `adbd`. Окно не закрывается при обрыве `adb connect` (`finishOnCloseSystemDialogs=false`) и при уничтожении Activity отправляет отказ, чтобы очистить ожидающий запрос.
 
 ## Ограничения и предупреждения
 
